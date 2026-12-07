@@ -26,6 +26,62 @@ function M.map_terminal_suspend(bufnr)
   vim.keymap.set("t", "<C-z>", "<Cmd>suspend<CR>", { buffer = bufnr, desc = "Suspend Neovim" })
 end
 
+---Returns whether this Neovim build's built-in `:terminal` natively negotiates the
+---Kitty keyboard protocol (CSI u) with child PTYs.
+---@return boolean
+function M._terminal_supports_kitty_keyboard()
+  return vim.fn ~= nil and vim.fn.has ~= nil and vim.fn.has("nvim-0.11") == 1 and vim.fn.has("win32") == 0
+end
+
+---Propagates Shift+Enter (`<S-CR>`) to an Antigravity CLI terminal buffer without
+---letting terminal-mode mappings (such as Snacks/LazyVim's `<C-j>` window-navigation
+---`nav_j`) intercept it.
+---
+---On Unix Neovim >= 0.11, `:terminal` natively negotiates the Kitty keyboard protocol
+---(`CSI > 5 u` -> `CSI ? 5 u`) with `agy`, so inserting `<S-CR>` non-remappably at
+---the front of the typeahead queue forwards true Shift+Enter (`CSI 13;2 u`) in exact
+---keystroke order while remaining safe inside non-Kitty subprocesses (e.g. `$EDITOR`).
+---On Neovim < 0.11 or Windows (ConPTY), where `:terminal` strips Shift into `\r`,
+---writes `\n` (`Ctrl+J`, also bound to `prompt.insert_newline` in `agy`) directly to
+---the PTY channel so `<C-j>` mappings cannot swallow it.
+---@param bufnr number?
+function M.send_terminal_newline(bufnr)
+  if M._terminal_supports_kitty_keyboard() and vim.api and vim.api.nvim_replace_termcodes and vim.api.nvim_feedkeys then
+    local shift_cr = vim.api.nvim_replace_termcodes("<S-CR>", true, false, true)
+    vim.api.nvim_feedkeys(shift_cr, "int", false)
+    return
+  end
+
+  bufnr = bufnr or (vim.api and vim.api.nvim_get_current_buf and vim.api.nvim_get_current_buf())
+  local chan = nil
+  if bufnr then
+    chan = (vim.b and vim.b[bufnr] and vim.b[bufnr].terminal_job_id) or (vim.bo and vim.bo[bufnr] and vim.bo[bufnr].channel)
+  end
+  if chan and chan > 0 and vim.fn and vim.fn.chansend then
+    pcall(vim.fn.chansend, chan, "\n")
+  elseif vim.api and vim.api.nvim_feedkeys then
+    vim.api.nvim_feedkeys("\n", "int", false)
+  end
+end
+
+---Maps Shift+Enter (`<S-CR>`) in terminal mode on a buffer to propagate a newline
+---to Antigravity CLI without colliding with `<C-j>` window-navigation keymaps.
+---@param bufnr number
+function M.map_terminal_newline(bufnr)
+  if not (bufnr and vim.api and vim.api.nvim_buf_is_valid and vim.api.nvim_buf_is_valid(bufnr)) then
+    return
+  end
+  local existing = vim.api.nvim_buf_call(bufnr, function()
+    return vim.fn.maparg("<S-CR>", "t", false, true)
+  end)
+  if existing and existing.buffer == 1 then
+    return
+  end
+  vim.keymap.set("t", "<S-CR>", function()
+    M.send_terminal_newline(bufnr)
+  end, { buffer = bufnr, desc = "New line" })
+end
+
 ---@param fn fun()
 local function ignoring_bufenter(fn)
   local saved = vim.o.eventignore

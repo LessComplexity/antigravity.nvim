@@ -319,6 +319,8 @@ local function adopt_existing_terminals()
     }
     table.insert(sessions, sess)
     attach_session_autocmds(sess, config, true)
+    utils.map_terminal_suspend(buf)
+    utils.map_terminal_newline(buf)
     tabs.setup_buffer_keymaps(buf, config)
 
     for _, win in ipairs(vim.api.nvim_list_wins()) do
@@ -497,6 +499,7 @@ local function start_terminal(cmd_string, env_table, effective_config, focus, se
     vim.bo[new_bufnr].buflisted = false
   end
   utils.map_terminal_suspend(new_bufnr)
+  utils.map_terminal_newline(new_bufnr)
   if tabs_cfg.enabled ~= false and tabs_cfg.keymaps == true then
     tabs.setup_buffer_keymaps(new_bufnr, effective_config)
   end

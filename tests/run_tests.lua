@@ -1042,6 +1042,220 @@ run_test("10. mcp_config.lua install, status, uninstall preserving existing serv
   assert_true(raw2.mcpServers.neovim == nil, "neovim removed")
 end)
 
+-- ============================================================================
+-- 11. Shift+Enter (<S-CR>) terminal propagation without <C-j> (nav_j) collision
+-- ============================================================================
+run_test("11. Shift+Enter (<S-CR>) maps on sessions and propagates cleanly past <C-j> nav_j", function()
+  local terminal = require("antigravity.terminal")
+  local utils = require("antigravity.utils")
+
+  -- 11a. Native provider installs buffer-local <S-CR> on every session tab
+  terminal.setup({
+    provider = "native",
+    show_native_term_exit_tip = false,
+    auto_insert = false,
+  }, "sh -c 'cat'", {})
+
+  terminal.open()
+  terminal.new_session({ name = "Tab2" })
+  local sessions = terminal.list_sessions()
+  assert_eq(#sessions, 2, "2 sessions open for <S-CR> check")
+  for _, s in ipairs(sessions) do
+    local map_scr = vim.api.nvim_buf_call(s.bufnr, function()
+      return vim.fn.maparg("<S-CR>", "t", false, true)
+    end)
+    assert_eq(map_scr.buffer, 1, "buffer-local <S-CR> terminal map set on session " .. s.index)
+  end
+  terminal.close_all()
+
+  -- 11b. map_terminal_newline respects an existing buffer-local <S-CR> mapping
+  local custom_buf = vim.api.nvim_create_buf(false, true)
+  vim.keymap.set("t", "<S-CR>", "custom", { buffer = custom_buf, desc = "User custom" })
+  utils.map_terminal_newline(custom_buf)
+  local kept = vim.api.nvim_buf_call(custom_buf, function()
+    return vim.fn.maparg("<S-CR>", "t", false, true)
+  end)
+  assert_eq(kept.desc, "User custom", "existing buffer-local <S-CR> preserved")
+  vim.api.nvim_buf_delete(custom_buf, { force = true })
+
+  -- 11c. End-to-end PTY test in a child Neovim event loop verifying both Kitty CSI u
+  --      propagation and legacy/Windows LF fallback with Snacks-style <C-j> mapped.
+  if vim.fn.executable("python3") == 1 then
+    local result_file = tmp_root .. "/scr_pty_result.txt"
+    local child_lua = tmp_root .. "/scr_pty_child.lua"
+    local cf = assert(io.open(child_lua, "wb"))
+    cf:write(string.format(
+      [[
+vim.opt.runtimepath:prepend(%q)
+package.path = %q .. "lua/?.lua;" .. %q .. "lua/?/init.lua;" .. package.path
+local utils = require("antigravity.utils")
+
+local py = [=[
+import sys, tty, termios, os, select
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+sys.stdout.write("\x1b[>4;2m\x1b[>5u\x1b[?u")
+sys.stdout.flush()
+r, _, _ = select.select([fd], [], [], 0.2)
+if r:
+    os.read(fd, 1024)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+while True:
+    r, _, _ = select.select([fd], [], [], 3.0)
+    if not r:
+        break
+    data = os.read(fd, 1024)
+    if not data or b"Q" in data:
+        break
+    sys.stdout.write("GOT:" + data.hex() + "\n")
+    sys.stdout.flush()
+sys.stdout.write("\x1b[<u")
+termios.tcsetattr(fd, termios.TCSADRAIN, old)
+]=]
+
+local ready = false
+local got = ""
+local nav_j_hits = 0
+local global_scr_hits = 0
+local buf = vim.api.nvim_get_current_buf()
+local job = vim.fn.termopen({ "python3", "-c", py }, {
+  on_stdout = function(_, data)
+    for _, line in ipairs(data or {}) do
+      if line:find("READY", 1, true) then
+        ready = true
+      end
+      local hex = line:match("GOT:([0-9a-f]+)")
+      if hex then
+        got = got .. hex
+      end
+    end
+  end,
+})
+vim.wait(2000, function()
+  return ready
+end, 10)
+
+vim.keymap.set("t", "<S-CR>", function()
+  global_scr_hits = global_scr_hits + 1
+end)
+vim.keymap.set("t", "<C-j>", function()
+  nav_j_hits = nav_j_hits + 1
+  return ""
+end, { buffer = buf, expr = true })
+
+-- Verify snacks provider's actual `antigravity_new_line` key callback end-to-end
+local captured_snacks_opts = nil
+package.loaded["snacks"] = {
+  terminal = {
+    open = function(_, opts)
+      captured_snacks_opts = opts
+      return nil
+    end,
+  },
+}
+local snacks_provider = require("antigravity.terminal.snacks")
+snacks_provider.open("agy", {}, { split_side = "right", split_width_percentage = 0.3 })
+local snacks_nl = captured_snacks_opts
+  and captured_snacks_opts.win
+  and captured_snacks_opts.win.keys
+  and captured_snacks_opts.win.keys.antigravity_new_line
+assert(snacks_nl and snacks_nl[1] == "<S-CR>" and type(snacks_nl[2]) == "function", "snacks antigravity_new_line missing")
+vim.keymap.set(snacks_nl.mode or "t", snacks_nl[1], function()
+  snacks_nl[2]({ buf = buf })
+end, { buffer = buf })
+
+local function to_hex(s)
+  return (s:gsub(".", function(c)
+    return string.format("%%02x", c:byte())
+  end))
+end
+
+vim.schedule(function()
+  vim.cmd("startinsert")
+  vim.defer_fn(function()
+    -- Kitty path (Unix Neovim >= 0.11)
+    vim.api.nvim_input("ab<S-CR>cd")
+    vim.defer_fn(function()
+      local kitty_got = got
+      local kitty_nav_j = nav_j_hits
+      local kitty_global = global_scr_hits
+
+      -- Fallback path (simulating Neovim < 0.11 / Windows ConPTY)
+      got = ""
+      nav_j_hits = 0
+      global_scr_hits = 0
+      utils._terminal_supports_kitty_keyboard = function()
+        return false
+      end
+      vim.api.nvim_input("ef<S-CR>gh")
+      vim.defer_fn(function()
+        local out = vim.json.encode({
+          kitty_supported = vim.fn.has("nvim-0.11") == 1 and vim.fn.has("win32") == 0,
+          kitty_got = kitty_got,
+          kitty_expected = to_hex("ab\27[13;2ucd"),
+          kitty_nav_j = kitty_nav_j,
+          kitty_global = kitty_global,
+          fallback_got = got,
+          fallback_expected = to_hex("ef\ngh"),
+          fallback_nav_j = nav_j_hits,
+          fallback_global = global_scr_hits,
+        })
+        local rf = assert(io.open(%q, "wb"))
+        rf:write(out)
+        rf:close()
+        pcall(vim.fn.chansend, job, "Q")
+        vim.defer_fn(function()
+          vim.cmd("qa!")
+        end, 80)
+      end, 200)
+    end, 200)
+  end, 50)
+end)
+]],
+      plugin_root,
+      plugin_root,
+      plugin_root,
+      result_file
+    ))
+    cf:close()
+
+    local done = false
+    local code = nil
+    local child = vim.fn.jobstart(
+      { "nvim", "--clean", "--headless", "-u", "NONE", "-c", "luafile " .. child_lua },
+      {
+        on_exit = function(_, c)
+          code = c
+          done = true
+        end,
+      }
+    )
+    assert_true(child > 0, "spawned child nvim for <S-CR> PTY test")
+    assert_true(
+      vim.wait(6000, function()
+        return done
+      end, 20),
+      "child nvim finished <S-CR> PTY test"
+    )
+    assert_eq(code, 0, "child nvim exited 0")
+
+    local rf = assert(io.open(result_file, "r"))
+    local res = vim.json.decode(rf:read("*a"))
+    rf:close()
+
+    if res.kitty_supported then
+      assert_eq(res.kitty_got, res.kitty_expected, "Kitty mode forwards true Shift+Enter CSI 13;2 u in order")
+    end
+    assert_eq(res.kitty_nav_j, 0, "Kitty mode never triggers <C-j> nav_j")
+    assert_eq(res.kitty_global, 0, "buffer-local <S-CR> overrides global <S-CR>")
+    assert_eq(res.fallback_got, res.fallback_expected, "fallback mode sends LF (Ctrl+J) in order")
+    assert_eq(res.fallback_nav_j, 0, "fallback mode never triggers <C-j> nav_j")
+    assert_eq(res.fallback_global, 0, "fallback mode overrides global <S-CR>")
+  end
+end)
+
 -- Cleanup server and temp dir
 pcall(function()
   require("antigravity").stop()

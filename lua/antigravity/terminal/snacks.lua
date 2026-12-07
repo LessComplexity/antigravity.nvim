@@ -177,9 +177,8 @@ local function build_opts(config, env_table, focus)
     keys = {
       antigravity_new_line = {
         "<S-CR>",
-        function()
-          -- Antigravity CLI maps Ctrl+J (`\n`) and Shift+Enter to `prompt.insert_newline`.
-          vim.api.nvim_feedkeys("\n", "t", true)
+        function(self)
+          utils.send_terminal_newline(self and self.buf or nil)
         end,
         mode = "t",
         desc = "New line",
